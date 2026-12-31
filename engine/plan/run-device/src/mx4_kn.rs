@@ -19,20 +19,7 @@ use tessera_steps::mx4_kn::{
 };
 
 type Key = (Mx4Kind, u64, usize, u32, u32, u32);
-type ShadowKey = (
-    ShadowFormat,
-    u64,
-    u64,
-    u64,
-    u64,
-    usize,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-    u32,
-);
+type ShadowKey = (ShadowFormat, [u64; 4], usize, [u32; 6]);
 
 pub(crate) struct ShadowEntry<D: Device> {
     buf: DeviceBuffer<D>,
@@ -44,9 +31,7 @@ pub(crate) struct Mx4KnCache<D: Device> {
     pub(crate) kernel: Option<D::Kernel>,
     cs_count_k: Option<D::Kernel>,
     cs_pack_k: Option<D::Kernel>,
-    sh_mx4_k: Option<D::Kernel>,
-    sh_nv4_max_k: Option<D::Kernel>,
-    sh_nv4_pack_k: Option<D::Kernel>,
+    shadow_k: [Option<D::Kernel>; 3],
     pub(crate) entries: HashMap<Key, Option<DeviceBuffer<D>>>,
     pub(crate) shadows: HashMap<ShadowKey, ShadowEntry<D>>,
     reqs: Vec<Mx4KnReq>,
@@ -61,9 +46,7 @@ crate::device_default!(
     kernel,
     cs_count_k,
     cs_pack_k,
-    sh_mx4_k,
-    sh_nv4_max_k,
-    sh_nv4_pack_k,
+    shadow_k,
     entries,
     shadows,
     reqs,
@@ -78,28 +61,15 @@ fn slot_offset(slot: Slot, skip: usize) -> usize {
 }
 
 fn shadow_key(r: &ShadowReq, ptr: &impl Fn(Slot) -> u64) -> ShadowKey {
-    let w = ptr(r.spec.weight);
-    let su = r.spec.su.map_or(0, |s| {
-        ptr(s) + slot_offset(s, r.spec.su_first * r.k as usize) as u64
-    });
-    let sv = r.spec.sv.map_or(0, |s| {
-        ptr(s) + slot_offset(s, r.spec.sv_first * r.n as usize) as u64
-    });
-    let sg = r.spec.signs.map_or(0, ptr);
-    (
-        r.spec.format,
-        w,
-        su,
-        sv,
-        sg,
-        r.out_bytes,
-        r.count,
-        r.n,
-        r.k,
-        r.k4,
-        r.book,
-        r.flags(),
-    )
+    let sc = |o: Option<Slot>, f, d| o.map_or(0, |s| ptr(s) + slot_offset(s, f * d) as u64);
+    let ptrs = [
+        ptr(r.spec.weight),
+        sc(r.spec.su, r.spec.su_first, r.k as usize),
+        sc(r.spec.sv, r.spec.sv_first, r.n as usize),
+        r.spec.signs.map_or(0, ptr),
+    ];
+    let dims = [r.count, r.n, r.k, r.k4, r.book, r.flags()];
+    (r.spec.format, ptrs, r.out_bytes, dims)
 }
 
 fn shadow_spans(
@@ -109,7 +79,7 @@ fn shadow_spans(
 ) -> [(u64, usize); 4] {
     let one = |opt: Option<Slot>| opt.map_or((0, 0), |s| (ptr(s), span(s)));
     [
-        (ptr(r.spec.weight), span(r.spec.weight)),
+        one(Some(r.spec.weight)),
         one(r.spec.su),
         one(r.spec.sv),
         one(r.spec.signs),
@@ -125,6 +95,12 @@ fn any_overlap(spans: &[(u64, usize); 4], base: u64, len: usize) -> bool {
 impl<D: Device> Mx4KnCache<D> {
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.shadows.is_empty()
+    }
+    pub(crate) fn has_kernels(&self) -> bool {
+        self.kernel.is_some()
+            || self.cs_count_k.is_some()
+            || self.cs_pack_k.is_some()
+            || self.shadow_k.iter().any(Option::is_some)
     }
     pub(crate) fn bind_plan(&mut self, plan: &Plan) {
         (self.reqs, self.shadow_reqs) = (plan_reqs(plan), shadow_plan_reqs(plan));
@@ -172,10 +148,8 @@ impl<D: Device> Mx4KnCache<D> {
         kn.saturating_add(sh)
     }
     fn keys(&self, ptr: impl Fn(Slot) -> u64) -> HashSet<Key> {
-        self.reqs
-            .iter()
-            .map(|r| (r.kind, ptr(r.slot), r.bytes, r.count, r.n, r.k))
-            .collect()
+        let m = |r: &Mx4KnReq| (r.kind, ptr(r.slot), r.bytes, r.count, r.n, r.k);
+        self.reqs.iter().map(m).collect()
     }
     fn shadow_keys(&self, ptr: impl Fn(Slot) -> u64) -> HashSet<ShadowKey> {
         self.shadow_reqs
@@ -226,27 +200,34 @@ fn prefix_sum_tiles(tile_bytes: &mut [u8]) -> u32 {
 }
 
 fn check_shadow_spans(r: &ShadowReq, span_of: &impl Fn(Slot) -> usize) -> Result<(), Error> {
+    let err = |m| Err(GpuError::Gpu(m).into());
     if span_of(r.spec.weight) < 16 {
-        return Err(GpuError::Gpu("fp4 shadow weight buffer too small").into());
+        return err("fp4 shadow weight buffer too small");
     }
-    if let Some(su) = r.spec.su {
-        let off = slot_offset(su, r.spec.su_first * r.k as usize);
-        let need = su.form.bytes(r.count as usize * r.k as usize);
-        if span_of(su).saturating_sub(off) < need {
-            return Err(GpuError::Gpu("fp4 shadow su buffer too small").into());
+    let sc = [
+        (
+            r.spec.su,
+            r.spec.su_first,
+            r.k,
+            "fp4 shadow su buffer too small",
+        ),
+        (
+            r.spec.sv,
+            r.spec.sv_first,
+            r.n,
+            "fp4 shadow sv buffer too small",
+        ),
+    ];
+    for (slot, first, dim, msg) in sc {
+        if let Some(s) = slot
+            && span_of(s).saturating_sub(slot_offset(s, first * dim as usize))
+                < s.form.bytes(r.count as usize * dim as usize)
+        {
+            return err(msg);
         }
     }
-    if let Some(sv) = r.spec.sv {
-        let off = slot_offset(sv, r.spec.sv_first * r.n as usize);
-        let need = sv.form.bytes(r.count as usize * r.n as usize);
-        if span_of(sv).saturating_sub(off) < need {
-            return Err(GpuError::Gpu("fp4 shadow sv buffer too small").into());
-        }
-    }
-    if let Some(sg) = r.spec.signs
-        && span_of(sg) < sg.bytes()
-    {
-        return Err(GpuError::Gpu("fp4 shadow signs buffer too small").into());
+    if r.spec.signs.is_some_and(|sg| span_of(sg) < sg.bytes()) {
+        return err("fp4 shadow signs buffer too small");
     }
     Ok(())
 }
@@ -322,72 +303,45 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Mx4KnCache<D> {
         r: ShadowReq,
         max_buf: &mut Option<DeviceBuffer<D>>,
     ) -> Result<(), Error> {
-        let (_, w_ptr, su_ptr, sv_ptr, sg_ptr, ..) = key;
+        let (_, ptrs, ..) = key;
         let dst = DeviceBuffer::<D>::alloc(ctx, r.out_bytes)?;
         let across = (r.n as usize / 128) * (r.k as usize / 128);
-        let flags = r.flags();
+        let args = |out_ptr: u64| {
+            let mut a = KernelArgs::new();
+            for p in [ptrs[0], ptrs[1], ptrs[2], ptrs[3], out_ptr] {
+                a.device_ptr(p);
+            }
+            for v in [r.n, r.k, r.k4, r.book, r.flags()] {
+                a.u32(v);
+            }
+            a
+        };
+        let run = |k: &<D as Device>::Kernel, y, mut a: KernelArgs| {
+            launch_grid(ctx, k, across, y, SHADOW_THREADS, SHADOW_SMEM, &mut a)
+        };
         match r.spec.format {
             ShadowFormat::Mxfp4p => {
-                let k = compiled::<D>(&mut self.sh_mx4_k, SHADOW_SRC, SHADOW_MX4_ENTRY)?;
-                let mut a = KernelArgs::new();
-                a.device_ptr(w_ptr)
-                    .device_ptr(su_ptr)
-                    .device_ptr(sv_ptr)
-                    .device_ptr(sg_ptr)
-                    .device_ptr(dst.device_ptr())
-                    .u32(r.n)
-                    .u32(r.k)
-                    .u32(r.k4)
-                    .u32(r.book)
-                    .u32(flags);
-                launch_grid(
-                    ctx,
-                    k,
-                    across,
-                    r.count as usize,
-                    SHADOW_THREADS,
-                    SHADOW_SMEM,
-                    &mut a,
-                )?;
+                let k = compiled::<D>(&mut self.shadow_k[0], SHADOW_SRC, SHADOW_MX4_ENTRY)?;
+                run(k, r.count as usize, args(dst.device_ptr()))?;
             }
             ShadowFormat::Nvfp4 => {
-                if max_buf.is_none() {
-                    *max_buf = Some(DeviceBuffer::<D>::alloc(ctx, 4)?);
+                let mb = match max_buf {
+                    Some(b) => b,
+                    None => max_buf.insert(DeviceBuffer::<D>::alloc(ctx, 4)?),
                 }
-                let mb = max_buf.as_ref().expect("allocated above").device_ptr();
+                .device_ptr();
                 ctx.upload(mb, &[0u8; 4])?;
-                let k_max = compiled::<D>(&mut self.sh_nv4_max_k, SHADOW_SRC, SHADOW_NV4_MAX)?;
-                let mut ma = KernelArgs::new();
-                ma.device_ptr(w_ptr)
-                    .device_ptr(su_ptr)
-                    .device_ptr(sv_ptr)
-                    .device_ptr(sg_ptr)
-                    .device_ptr(mb)
-                    .u32(r.n)
-                    .u32(r.k)
-                    .u32(r.k4)
-                    .u32(r.book)
-                    .u32(flags);
-                launch_grid(ctx, k_max, across, 1, SHADOW_THREADS, SHADOW_SMEM, &mut ma)?;
+                let k_max = compiled::<D>(&mut self.shadow_k[1], SHADOW_SRC, SHADOW_NV4_MAX)?;
+                run(k_max, 1, args(mb))?;
                 ctx.finish()?;
                 let mut raw = [0u8; 4];
                 ctx.download(mb, &mut raw)?;
                 let head = ShadowReq::nvfp4_head(f32::from_bits(u32::from_le_bytes(raw)));
                 ctx.upload(dst.device_ptr(), &head.to_le_bytes())?;
-                let k_pack = compiled::<D>(&mut self.sh_nv4_pack_k, SHADOW_SRC, SHADOW_NV4_PACK)?;
-                let mut pa = KernelArgs::new();
-                pa.device_ptr(w_ptr)
-                    .device_ptr(su_ptr)
-                    .device_ptr(sv_ptr)
-                    .device_ptr(sg_ptr)
-                    .device_ptr(dst.device_ptr())
-                    .u32(r.n)
-                    .u32(r.k)
-                    .u32(r.k4)
-                    .u32(r.book)
-                    .u32(flags)
-                    .bytes(&head.to_le_bytes());
-                launch_grid(ctx, k_pack, across, 1, SHADOW_THREADS, SHADOW_SMEM, &mut pa)?;
+                let k_pack = compiled::<D>(&mut self.shadow_k[2], SHADOW_SRC, SHADOW_NV4_PACK)?;
+                let mut pa = args(dst.device_ptr());
+                pa.bytes(&head.to_le_bytes());
+                run(k_pack, 1, pa)?;
             }
         }
         self.shadows.insert(key, ShadowEntry { buf: dst, spans });
@@ -488,30 +442,32 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         })
     }
     pub(crate) fn ensure_mx4_kn(&mut self, mut sum: Grid<'_>) -> Result<(), Error> {
-        let epoch = self.base.held.mx4_gen();
+        let (epoch, sh_epoch) = (self.base.held.mx4_gen(), self.base.held.shadow_gen());
         if epoch != self.mx4_kn.mx4_gen {
             self.remove_caches(|_| true, |_, _| false, &mut sum)?;
             self.mx4_kn.mx4_gen = epoch;
         }
-        let sh_epoch = self.base.held.shadow_gen();
         if sh_epoch != self.mx4_kn.shadow_gen {
             self.remove_caches(|_| false, |_, _| true, &mut sum)?;
             self.mx4_kn.shadow_gen = sh_epoch;
         }
-        let mut delta_kn = 0u64;
-        let mut delta_sh = 0u64;
+        let (mut delta_kn, mut delta_sh) = (0u64, 0u64);
+        let fixed = self
+            .base
+            .held
+            .total()
+            .saturating_add(self.pager_vram())
+            .saturating_add(self.base.stage)
+            .saturating_add(self.extra_bytes());
         if !self.mx4_kn.reqs.is_empty() || !self.mx4_kn.shadow_reqs.is_empty() {
-            let keys = self.active_kn();
-            delta_kn = keys
-                .iter()
-                .filter(|k| k.0 == Mx4Kind::Kn && !self.mx4_kn.entries.contains_key(*k))
-                .map(|k| k.2 as u64)
-                .sum();
-            let skeys = self.active_shadows();
+            let (keys, skeys) = self.active_keys();
+            let (en, sh) = (&self.mx4_kn.entries, &self.mx4_kn.shadows);
+            let k_add = |k: &Key| (k.0 == Mx4Kind::Kn && !en.contains_key(k)).then_some(k.2 as u64);
+            delta_kn = keys.iter().filter_map(k_add).sum();
             delta_sh = skeys
                 .iter()
-                .filter(|k| !self.mx4_kn.shadows.contains_key(*k))
-                .map(|k| k.5 as u64)
+                .filter(|k| !sh.contains_key(*k))
+                .map(|k| k.2 as u64)
                 .sum();
             let delta = delta_kn.saturating_add(delta_sh);
             if delta > 0 {
@@ -523,38 +479,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 }
                 self.check_var_budget(delta)?;
                 if delta_sh > 0 {
-                    let used = self
-                        .base
-                        .held
-                        .total()
-                        .saturating_add(self.pager_vram())
-                        .saturating_add(self.base.stage)
-                        .saturating_add(self.extra_bytes())
-                        .saturating_add(self.base.peer_charge())
-                        .saturating_add(delta_kn);
+                    let used = fixed.saturating_add(self.base.peer_charge() + delta_kn);
                     let need = usize::try_from(delta_sh).unwrap_or(usize::MAX);
-                    tessera_run::held::check_repack_alloc(
-                        used,
-                        need,
-                        self.base.budget(),
-                        self.ctx.unified(),
-                    )?;
+                    let (b, u) = (self.base.budget(), self.ctx.unified());
+                    tessera_run::held::check_repack_alloc(used, need, b, u)?;
                 }
             }
         }
-        let beside = self.pager_vram();
-        let base_used = self
-            .base
-            .held
-            .total()
-            .saturating_add(beside)
-            .saturating_add(self.base.stage)
-            .saturating_add(self.extra_bytes())
-            .saturating_add(delta_kn)
-            .saturating_add(delta_sh);
+        let base_used = fixed.saturating_add(delta_kn).saturating_add(delta_sh);
         let mut cs_spent = 0u64;
-        let base = &self.base;
-        let h = &self.base.held;
+        let (base, h) = (&self.base, &self.base.held);
         let res = self.mx4_kn.ensure_with(
             self.ctx,
             |s| device_buf::<D>(h.get(s)).device_ptr() + s.start() as u64,
@@ -575,45 +509,28 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         res?;
         Ok(())
     }
-    fn active_kn(&self) -> HashSet<Key> {
+    fn active_keys(&self) -> (HashSet<Key>, HashSet<ShadowKey>) {
         // Failed binds can leave fewer slots than the plan references.
         if self.dirty {
-            return HashSet::new();
+            return Default::default();
         }
-        self.mx4_kn
-            .keys(|s| device_buf::<D>(self.base.held.get(s)).device_ptr() + s.start() as u64)
-    }
-    fn active_shadows(&self) -> HashSet<ShadowKey> {
-        if self.dirty {
-            return HashSet::new();
-        }
-        self.mx4_kn
-            .shadow_keys(|s| device_buf::<D>(self.base.held.get(s)).device_ptr() + s.start() as u64)
+        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr() + s.start() as u64;
+        (self.mx4_kn.keys(ptr), self.mx4_kn.shadow_keys(ptr))
     }
     pub(crate) fn has_idle_kn(&self) -> bool {
         if self.mx4_kn.is_empty() {
             return false;
         }
-        let active = self.active_kn();
-        let active_sh = self.active_shadows();
-        self.mx4_kn.entries.keys().any(|key| !active.contains(key))
-            || self
-                .mx4_kn
-                .shadows
-                .keys()
-                .any(|key| !active_sh.contains(key))
+        let (active, active_sh) = self.active_keys();
+        self.mx4_kn.entries.keys().any(|k| !active.contains(k))
+            || self.mx4_kn.shadows.keys().any(|k| !active_sh.contains(k))
     }
     pub(crate) fn trim_mx4_kn(&mut self, sum: &mut Grid<'_>) -> Result<(), Error> {
         if self.mx4_kn.is_empty() {
             return Ok(());
         }
-        let active = self.active_kn();
-        let active_sh = self.active_shadows();
-        self.remove_caches(
-            |key| !active.contains(key),
-            |key, _| !active_sh.contains(key),
-            sum,
-        )
+        let (active, active_sh) = self.active_keys();
+        self.remove_caches(|k| !active.contains(k), |k, _| !active_sh.contains(k), sum)
     }
     pub(crate) fn invalidate_slot(
         &mut self,
