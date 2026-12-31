@@ -199,6 +199,10 @@
           "takes": true
         },
         {
+          "flag": "--prefill-shadow",
+          "takes": true
+        },
+        {
           "flag": "--kv-cache-tokens",
           "takes": true
         },
@@ -678,6 +682,10 @@
         },
         {
           "flag": "--act-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--prefill-shadow",
           "takes": true
         },
         {
@@ -1246,6 +1254,10 @@
         },
         {
           "flag": "--act-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--prefill-shadow",
           "takes": true
         },
         {
@@ -1824,6 +1836,10 @@
         },
         {
           "flag": "--act-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--prefill-shadow",
           "takes": true
         },
         {
@@ -2615,6 +2631,10 @@
               "takes": true
             },
             {
+              "flag": "--prefill-shadow",
+              "takes": true
+            },
+            {
               "flag": "--kv-cache-tokens",
               "takes": true
             },
@@ -3168,6 +3188,7 @@
       "mtp",
       "no_host_embed",
       "parts",
+      "prefill_shadow",
       "prefix_marks",
       "priority",
       "read_threads",
