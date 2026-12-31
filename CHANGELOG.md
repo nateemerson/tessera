@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.8.28](https://github.com/kindlingai/tessera/compare/v0.8.27...v0.8.28) (2026-12-31)
+
+
+### Features
+
+* **ax8860-attention:** share attend_common and lower MLA and ring KV append ([#5272](https://github.com/kindlingai/tessera/issues/5272)) ([58e7445](https://github.com/kindlingai/tessera/commit/58e74457d875897cbeb71b3b63ae33fd5d421d37))
+* **ax8860:** add planar quantized matmuls, nvfp4p/w4a8p forms, and matmul tuning ([#5196](https://github.com/kindlingai/tessera/issues/5196)) ([311d223](https://github.com/kindlingai/tessera/commit/311d223605e646b11c9d317aec572d2469c1f7a5))
+* **ax8860:** lower Allow masks, candidate scores and whole-sequence attention ([#5199](https://github.com/kindlingai/tessera/issues/5199)) ([f434a42](https://github.com/kindlingai/tessera/commit/f434a427d594800f11be4fac343d8c9bd64fcd8b))
+* **ax8860:** lower routed experts and routers ([#5237](https://github.com/kindlingai/tessera/issues/5237)) ([86434ac](https://github.com/kindlingai/tessera/commit/86434acc1851f9caca7e4db68405b147a7996070))
+* **mistral5:** add Pixtral vision encoder, codec, and multimodal wiring ([#5242](https://github.com/kindlingai/tessera/issues/5242)) ([62760d1](https://github.com/kindlingai/tessera/commit/62760d133549a17971b09854293cf4f7552fcc8c))
+* **speculate,engine:** support stateful targets in dual DFlash+MTP ([#5266](https://github.com/kindlingai/tessera/issues/5266)) ([47b360f](https://github.com/kindlingai/tessera/commit/47b360f30eee244d759a8769f61bf51c92985a9a))
+
+
+### Bug Fixes
+
+* **maix2027:** mask out-of-window picked keys in MLA attention ([#5287](https://github.com/kindlingai/tessera/issues/5287)) ([4cec4d6](https://github.com/kindlingai/tessera/commit/4cec4d69f75088320b6aa2a2028e794608dc7e0b))
+* **metal:** compile the tensor-op attention kernels with the macOS 27.3 SDK ([#5277](https://github.com/kindlingai/tessera/issues/5277)) ([a654db8](https://github.com/kindlingai/tessera/commit/a654db8fbe3eedaf82967aa8d2d1895ec2ce3266))
+* **profile:** split unified plan cache budget and raise &gt;=64 GiB unified floor ([#5260](https://github.com/kindlingai/tessera/issues/5260)) ([c7c3b74](https://github.com/kindlingai/tessera/commit/c7c3b74e90a7c13a8f0a7e89585e9546dbb4f469))
+
+
+### Performance
+
+* **ax8860-delta:** coalesce ragged delta state across same-slot rows ([#5261](https://github.com/kindlingai/tessera/issues/5261)) ([b7fa656](https://github.com/kindlingai/tessera/commit/b7fa656134cfe19feb5a505d63c107f6199093ee))
+* **ax8860-linear:** tile gemm and use the matrix units for bf16 ([#5264](https://github.com/kindlingai/tessera/issues/5264)) ([40b1978](https://github.com/kindlingai/tessera/commit/40b19789469a90a6127579b3928cd3e49fc22d5a))
+* **maix2027:** cost-based matmul tile selection and gemm cost calibration ([#5280](https://github.com/kindlingai/tessera/issues/5280)) ([9e045fd](https://github.com/kindlingai/tessera/commit/9e045fd8e6b31677b26815f749e9322a1df74e3f))
+* **maix2027:** loop MLA ring attention over physical ring rows ([#5285](https://github.com/kindlingai/tessera/issues/5285)) ([ff54c8c](https://github.com/kindlingai/tessera/commit/ff54c8c6e5b004b347302d7f660ddd2d3c5dd1bf))
+* **maix2027:** speed up matmul planning and centralize simulator cost constants ([#5286](https://github.com/kindlingai/tessera/issues/5286)) ([88c5b96](https://github.com/kindlingai/tessera/commit/88c5b9643c7704e6d83a553ec00ef703035380fa))
+
 ## [0.8.27](https://github.com/kindlingai/tessera/compare/v0.8.26...v0.8.27) (2026-12-31)
 
 
